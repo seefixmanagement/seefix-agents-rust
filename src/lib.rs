@@ -21,3 +21,5 @@ pub mod report_workers;
 mod inference_scheduler;
 
 mod safety_hint;
+
+pub mod maintenance_decision;
