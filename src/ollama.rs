@@ -179,6 +179,16 @@ impl Ollama {
             .await
     }
 
+    /// A malformed visual observation must be rechecked with the original photographs,
+    /// never repaired by a text-only model that cannot inspect the evidence.
+    pub async fn visual_observation_with_timeout<T>(
+        &self, request: ChatRequest<'_>, timeout: Duration,
+        validate: impl Fn(&str) -> Option<T>,
+    ) -> TransportResult<T> {
+        let messages = request.messages.clone();
+        self.structured_chat_with_timeout(request, validate, move |_| Some(messages.clone()), timeout).await
+    }
+
     pub async fn structured_chat<T>(
         &self,
         request: ChatRequest<'_>,
