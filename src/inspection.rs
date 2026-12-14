@@ -1669,6 +1669,42 @@ pub(crate) fn routine_task(a: &Value, reference: &Value) -> bool {
     })
 }
 
+// Narrow visible repair tasks across trades. This is a scheduling candidate,
+// not proof of safe access, resource readiness or hidden component condition.
+pub(crate) fn bounded_repair_task(a: &Value, reference: &Value) -> bool {
+    let Some(category) = a["category"].as_str() else { return false };
+    let v = &a["risk_verification"];
+    if reference["Name"].as_str() != Some(category)
+        || !reference["DefaultRequiredCapability"].as_str().is_some_and(|s| !s.trim().is_empty())
+        || !reference["DefaultRequiredService"].as_str().is_some_and(|s| !s.trim().is_empty())
+        || a["analysis_certainty"] != "High" || a["field_safety_review_required"] != false
+        || !matches!(a["recommended_urgency"].as_str(), Some("Low" | "Medium"))
+        || v["status"] != "evidence_normalized" || v["partial_evidence"] != false
+        || v["scope_conflict_corrected"] != false || v["category_conflict_corrected"] == true
+        || !v["unsupported_claims"].as_array().is_some_and(Vec::is_empty)
+        || !ROUTINE_FLAGS.iter().all(|k| a["risk_flags"][*k] == false) { return false; }
+    let Some(findings) = a["defect_findings"].as_array() else { return false; };
+    if findings.is_empty() || findings.len() > MAX_COMPACT_FINDINGS { return false; }
+    static UNSAFE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:electri\w*|wire|wiring|fire|smoke|gas|chemical|sewage|biohazard|mou?ld|asbestos|flood\w*|structur\w*|unstable|collapse|support|beam|column|railing|anchor|displac\w*|failed|failure|load-bearing|ceiling|roof|ladder|height|glass|sharp|machinery|powered|exit|blocked|leak\w*|crack\w*|uncertain|suspect\w*|possible|possibly|maybe|unknown|contamin\w*|no visible|not damaged|intact)\b").unwrap());
+    static PLUMBING_PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:toilet|urinal|cistern|flush)\b.*\b(?:cover|lid|handle)\b|\b(?:cover|lid|handle)\b.*\b(?:toilet|urinal|cistern|flush)\b").unwrap());
+    static DAMAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:missing|broken|damaged|loose|absent)\b").unwrap());
+    static FINISH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:paint|plaster|surface finish|wall finish|coating)\b").unwrap());
+    static FINISH_DAMAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:peeling|flaking|chipped|discolored|discoloured)\b").unwrap());
+    findings.iter().all(|f| {
+        let (Some(p), Some(d)) = (f["component"].as_str(), f["condition"].as_str()) else { return false; };
+        let detail = format!("{p} {d}");
+        if !describes_defect(d) || UNSAFE.is_match(&detail)
+            || !ROUTINE_FLAGS.iter().all(|k| f["risk_flags"][*k] == false) { return false; }
+        match f["category_hint"].as_str().unwrap_or(category) {
+            "Plumbing and Water Damage" => PLUMBING_PART.is_match(&detail) && DAMAGE.is_match(d),
+            "Structural and Surface Damage" => FINISH.is_match(&detail) && FINISH_DAMAGE.is_match(d),
+            "Building Fixtures and Equipment" => FIXTURE_COMPONENT.is_match(p) && FIXTURE_PART.is_match(&detail) && FIXTURE_CONDITION.is_match(d),
+            "Sanitation and Environmental" | "Roads, Walkways and Grounds" => CLEAN_COMPONENT.is_match(p) && CLEAN_CONDITION.is_match(d),
+            _ => false,
+        }
+    })
+}
+
 pub fn apply_policy(
     result: &mut Value,
     reference: &Value,
@@ -1695,7 +1731,8 @@ pub fn apply_policy(
     // review state. Missing, reduced-resolution, contradictory and hazardous
     // evidence remains under human review.
     let routine_candidate = facility && !overview && routine_task(assessment, reference);
-    let mut review = !routine_candidate;
+    let repair_candidate = facility && !overview && bounded_repair_task(assessment, reference);
+    let mut review = !(routine_candidate || repair_candidate);
     let mut effective = normalized;
     let mut reasons: Vec<String> = Vec::new();
     let mut raise = |urgency: Urgency, reason: String| {
@@ -1785,7 +1822,7 @@ pub fn apply_policy(
         review = true;
         reasons.push("Other or Uncertain always requires Maintenance Supervisor review.".into());
     }
-    if reference["RequiresMaintenanceReview"] == true {
+    if reference["RequiresMaintenanceReview"] == true && !repair_candidate {
         review = true;
         reasons.push("DamageCategories reference requires Maintenance Office review.".into());
     }
@@ -1808,8 +1845,8 @@ pub fn apply_policy(
     if matches!(effective, Urgency::High | Urgency::Critical) {
         review = true;
     }
-    if routine_candidate && !review {
-        reasons.push("Supported routine task; eligible for independent API routing and worker checks, not safety clearance or work authorization.".into());
+    if (routine_candidate || repair_candidate) && !review {
+        reasons.push("Supported bounded maintenance task; eligible for independent API routing and worker checks, not safety clearance or work authorization.".into());
     } else if review {
         reasons.push("Human review required: task is outside the bounded routine scope, category configuration is incomplete, or visual evidence is uncertain or hazardous.".into());
     }
@@ -1828,6 +1865,7 @@ pub fn apply_policy(
     assessment["recommended_urgency"] = json!(effective);
     assessment["needs_review"] = json!(review);
     assessment["routine_candidate"] = json!(routine_candidate && !review);
+    assessment["repair_candidate"] = json!(repair_candidate && !review);
     if routine_candidate && !review {
         assessment["follow_up_questions"] = json!([]);
     }
