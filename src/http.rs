@@ -59,6 +59,7 @@ pub fn router(state: App) -> Router {
             "/api/work-orders/{work_order_id}/review",
             post(crate::work_orders::review),
         )
+        .route("/api/maintenance-decision/recommend", post(crate::maintenance_decision::decide))
         .route("/api/monitor/run", post(crate::monitor::run_now))
         .route(
             "/api/maintenance-requests/{maintenance_request_id}/procurement-package/preview",
