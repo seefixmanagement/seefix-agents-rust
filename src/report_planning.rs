@@ -20,6 +20,8 @@ impl Planning {
     pub fn note(&self) -> &'static str {
         if self.crew_basis == "bounded_routine_poc_allowance" {
             "One-person scheduling allowance for the bounded supported routine tasks only; not a measured repair estimate or safe staffing certification. Stop and request review if actual work requires more time, people, equipment or safety controls."
+        } else if self.crew_basis == "bounded_repair_scheduling_allowance" {
+            "Provisional scheduling allowance for supported visible repair tasks. Confirm actual scope, resources and safe access before starting; stop and escalate unexpected hazards."
         } else if self.inspection_only {
             "Estimates are an initial inspection/coordination planning allowance only, not a repair estimate, safe staffing minimum, or authorization to enter the hazard area. Confirm actual repair hours, crew, qualifications and schedule after field inspection; do not delay urgent safety response."
         } else {
@@ -41,7 +43,7 @@ pub(crate) fn plan(a: &Value, knowledge: &Value) -> Planning {
         || !matches!(a["analysis_certainty"].as_str(), Some("Medium" | "High"))
         || a["category"] == "Other or Uncertain"
         || knowledge["unmapped_categories"].as_array().is_some_and(|v| !v.is_empty())
-        || a["risk_verification"]["finding_category_conflict"] == true
+        || (a["risk_verification"]["finding_category_conflict"] == true && a["repair_candidate"] != true)
         || a["risk_verification"]["category_conflict_corrected"] == true
         || (a["needs_review"] == true && a["defect_findings"].as_array().is_some_and(|f| f.len() > 1))
         || [
@@ -85,6 +87,23 @@ pub(crate) fn plan(a: &Value, knowledge: &Value) -> Planning {
             duration_max: None,
             labor_basis: "bounded_routine_poc_allowance",
             crew_basis: "bounded_routine_poc_allowance",
+            duration_basis: "deferred_pending_actual_work",
+            inspection_only: false,
+        };
+    }
+    // Explicit bounded repair candidates can use a conservative scheduling
+    // allowance when the category has no repair history. This is not a quote,
+    // measured repair duration, readiness verification or staffing certificate.
+    if a["repair_candidate"] == true && a["needs_review"] == false
+        && crate::inspection::bounded_repair_task(a, &knowledge["category"]) {
+        let count = a["defect_findings"].as_array().map_or(1, Vec::len) as f64;
+        let crew = knowledge["required_categories"].as_array().map_or(1, Vec::len).clamp(1, 4) as i32;
+        return Planning {
+            labor_min: 0.5 * count, labor_max: 2.0 * count,
+            crew_min: 1, crew_max: crew,
+            duration_min: None, duration_max: None,
+            labor_basis: "bounded_repair_scheduling_allowance",
+            crew_basis: "bounded_repair_scheduling_allowance",
             duration_basis: "deferred_pending_actual_work",
             inspection_only: false,
         };
