@@ -8,7 +8,7 @@ use sqlx::Row;
 use std::collections::HashSet;
 use uuid::Uuid;
 
-const VERSION: &str = "maintenance-request-v6-multi-trade-inspection";
+const VERSION: &str = "maintenance-request-v7-bounded-repair";
 
 #[derive(Serialize)]
 struct Draft {
@@ -160,7 +160,7 @@ pub async fn generate(
         "generationMode":"defect_grounded","sourceModelId":model_id,
         "sourceAssessmentPromptVersion":result["prompt_version"],"maintenanceRequestPromptVersion":VERSION,
         "rawUrgency":policy["raw_urgency"],"effectiveUrgency":policy["effective_urgency"],
-        "policyReason":policy["reason"],"routineCandidate":a["routine_candidate"],"visibleEvidence":defect_observations(a),"defectFindings":a["defect_findings"],"riskFlags":a["risk_flags"],"riskVerification":a["risk_verification"],
+        "policyReason":policy["reason"],"routineCandidate":a["routine_candidate"],"repairCandidate":a["repair_candidate"],"visibleEvidence":defect_observations(a),"defectFindings":a["defect_findings"],"riskFlags":a["risk_flags"],"riskVerification":a["risk_verification"],
         "laborEstimateBasis":planning.labor_basis,
         "manpowerEstimateBasis":planning.crew_basis,
         "durationEstimateBasis":planning.duration_basis,
@@ -330,7 +330,7 @@ fn grounded_draft(
     };
     let facts = defect_observations(a);
     let primary = facts.first().map(String::as_str);
-    let mut safety = vec!["Maintenance Office must confirm the defect and establish appropriate safety controls before corrective work."];
+    let mut safety = vec!["Assigned qualified personnel must confirm the defect and establish appropriate safety controls before corrective work. Escalate any unresolved hazard."];
     let flags = &a["risk_flags"];
     if a["field_safety_review_required"] == true {
         safety.push("Prompt qualified field safety review; restrict use of potentially affected supports as appropriate until verified. The maintenance urgency is not a safety clearance.");
@@ -372,8 +372,10 @@ fn grounded_draft(
             "Inspect the reported loose or missing non-load-bearing furniture handle, knob, screw or fastener and adjust or replace only that small fitting if safe."
         };
         format!("{task} Visible findings: {}. Stop and request review if the actual condition, scope, resources or safety needs differ.", facts.join("; "))
+    } else if planning.crew_basis == "bounded_repair_scheduling_allowance" {
+        format!("Perform only the supported localized corrective work for these visible defects: {}. Verify the actual condition, safe access, materials and tools before starting. Stop and escalate if the scope differs or a hazard is found.", facts.join("; "))
     } else if planning.inspection_only && !facts.is_empty() {
-        format!("Qualified inspection only: {}. Establish actual defect scope, required trades, site safety and repair authorization. Do not perform corrective work under this inspection allowance. Document findings for Maintenance Office review.", facts.join("; "))
+        format!("Corrective scope pending verified evidence: {}. Maintenance Office must resolve the actual defect scope, required trades and safety constraints before authorizing repair. No separate inspection assignment is generated.", facts.join("; "))
     } else if facts.is_empty() {
         "Inspect the reported facility concern and establish a verified defect scope before proposing repair. No specific component is confirmed for repair by the available observations.".to_owned()
     } else {
@@ -382,7 +384,7 @@ fn grounded_draft(
     scope.push_str(" ");
     scope.push_str(planning.note());
     Draft {
-        required_service: if bounded_routine { text("DefaultRequiredService").expect("routine category service is required") } else if planning.inspection_only { primary.map(|fact|format!("Qualified inspection only — {fact}.")).unwrap_or_else(||format!("Qualified inspection of reported {category} concern; confirm corrective scope.")) } else { primary.map(|fact|format!("Inspection and corrective maintenance of reported defect — {fact}.")).unwrap_or_else(||format!("Qualified inspection of reported {category} concern; confirm corrective scope.")) },
+        required_service: if bounded_routine || planning.crew_basis == "bounded_repair_scheduling_allowance" { text("DefaultRequiredService").expect("bounded category service is required") } else if planning.inspection_only { primary.map(|fact|format!("Qualified inspection only — {fact}.")).unwrap_or_else(||format!("Qualified inspection of reported {category} concern; confirm corrective scope.")) } else { primary.map(|fact|format!("Inspection and corrective maintenance of reported defect — {fact}.")).unwrap_or_else(||format!("Qualified inspection of reported {category} concern; confirm corrective scope.")) },
         required_capability: if planning.inspection_only { format!("Qualified inspection for {category}; Maintenance Office must verify all affected trades before repair.") } else { text("DefaultRequiredCapability").unwrap_or_else(||format!("Qualified maintenance capability for {category}, including inspection and authorized corrective work.")) },
         scope_of_work: scope,
         safety_requirements: Some(safety),
