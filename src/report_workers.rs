@@ -307,10 +307,21 @@ impl Queue {
             Ok(())
         }.await;
         if let Err(error) = outcome {
-            let message: String = error.to_string().chars().take(2000).collect();
+            // Report diagnostics are bounded codes, not provider bodies or connection URLs.
+            let message: String = if matches!(self, Queue::Report) {
+                if error.is::<crate::report_engine::FastReportDeadline>() {
+                    "REPORT_INFERENCE_TIMEOUT".into()
+                } else if error.is::<sqlx::Error>() {
+                    "REPORT_DATABASE_ERROR".into()
+                } else {
+                    "REPORT_ASSESSMENT_ERROR".into()
+                }
+            } else {
+                error.to_string().chars().take(2000).collect()
+            };
             eprintln!(
-                "SEEFIX report job {} attempt {} failed",
-                job.id, job.attempt
+                "SEEFIX report job {} attempt {} failed code={}",
+                job.id, job.attempt, if matches!(self, Queue::Report) { message.as_str() } else { "JOB_ERROR" }
             );
             let saved = match self {
                 Queue::Report => engine.fail(job.report, job.attempt, &message).await,

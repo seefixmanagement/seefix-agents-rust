@@ -15,6 +15,20 @@ use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
+#[derive(Debug)]
+pub(crate) struct FastReportDeadline;
+
+impl std::fmt::Display for FastReportDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("REPORT_INFERENCE_TIMEOUT")
+    }
+}
+impl Error for FastReportDeadline {}
+
+fn retry_report_timeout(attempt: i32, error: &str) -> bool {
+    attempt == 1 && error == "REPORT_INFERENCE_TIMEOUT"
+}
+
 pub struct EngineState {
     pub db: PgPool,
     pub ollama: Arc<Ollama>,
@@ -115,7 +129,7 @@ impl EngineState {
                         "SEEFIX report fast_deadline report_id={report} deadline_s={} no_legacy_fallback=true",
                         deadline.as_secs()
                     );
-                    return Err("Fast report inference exceeded the total deadline; no assessment was accepted.".into());
+                    return Err(FastReportDeadline.into());
                 }
             }
         } else {
@@ -491,18 +505,27 @@ impl EngineState {
 
     pub async fn fail(&self, id: Uuid, attempt: i32, error: &str) -> Result<()> {
         let mut tx = self.db.begin().await?;
+        let retry = retry_report_timeout(attempt, error);
+        let status = if retry { "PENDING" } else { "FAILED" };
         let number: Option<String> = sqlx::query_scalar(
-            r#"UPDATE "dbo"."Reports" SET "AgentStatus"='FAILED',"AgentCompletedAt"=now(),"AgentLastError"=$3,"AgentNextRetryAt"=NULL
+            r#"UPDATE "dbo"."Reports" SET "AgentStatus"=$4,
+                "AgentCompletedAt"=CASE WHEN $5 THEN NULL ELSE now() END,
+                "AgentLastError"=$3,
+                "AgentNextRetryAt"=CASE WHEN $5 THEN now()+interval '5 seconds' ELSE NULL END,
+                "AgentClaimedAt"=CASE WHEN $5 THEN NULL ELSE "AgentClaimedAt" END,
+                "AgentClaimedBy"=CASE WHEN $5 THEN NULL ELSE "AgentClaimedBy" END,
+                "AgentStartedAt"=CASE WHEN $5 THEN NULL ELSE "AgentStartedAt" END
                WHERE "Id"=$1 AND "AgentAttemptCount"=$2 AND "Status"='SUBMITTED' AND "AgentStatus"='PROCESSING' RETURNING "ReportNo""#,
-        ).bind(id).bind(attempt).bind(error).fetch_optional(&mut *tx).await?;
+        ).bind(id).bind(attempt).bind(error).bind(status).bind(retry).fetch_optional(&mut *tx).await?;
         if let Some(number) = number {
+            eprintln!("SEEFIX report failure transition report_id={id} attempt={attempt} status={status} retry={retry}");
             outbox(
                 &mut tx,
                 id,
                 &number,
                 attempt,
-                "report.assessment.failed",
-                "FAILED",
+                if retry { "report.assessment.retrying" } else { "report.assessment.failed" },
+                status,
             )
             .await?;
         }
@@ -641,6 +664,14 @@ pub fn contact_sheet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeout_retry_is_bounded_and_only_for_typed_deadline() {
+        assert!(retry_report_timeout(1, &FastReportDeadline.to_string()));
+        assert!(!retry_report_timeout(2, &FastReportDeadline.to_string()));
+        assert!(!retry_report_timeout(1, "database failed"));
+        assert!(!retry_report_timeout(1, "invalid image"));
+    }
 
     #[test]
     fn numbered_contact_sheet_preserves_every_distinct_panel() {
